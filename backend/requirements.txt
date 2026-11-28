@@ -1,0 +1,11 @@
+fastapi[standard]>=0.115
+sqlalchemy>=2.0
+alembic>=1.13
+pymysql>=1.1
+cryptography>=42
+pydantic-settings>=2.4
+argon2-cffi>=23.1
+pyjwt>=2.9
+livekit-api>=1.0
+pytest>=8.3
+httpx>=0.27

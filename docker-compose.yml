@@ -1,0 +1,30 @@
+# Local development services. Values come from ./.env (copy .env.example).
+name: nearbyt
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: nearbyt
+      MYSQL_USER: nearbyt
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
+    ports: ["127.0.0.1:3306:3306"]
+    volumes: [mysql-data:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p$$MYSQL_ROOT_PASSWORD"]
+      interval: 5s
+      retries: 20
+
+  livekit:
+    image: livekit/livekit-server:v1.13
+    command: --config /etc/livekit.yaml --node-ip 127.0.0.1
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?set in .env}: ${LIVEKIT_API_SECRET:?set in .env}"
+    volumes: ["./infra/livekit.yaml:/etc/livekit.yaml:ro"]
+    ports:
+      - "127.0.0.1:7880:7880"        # signaling (WebSocket) + RoomService API
+      - "7881:7881"                  # WebRTC over TCP fallback
+      - "7882:7882/udp"              # WebRTC media (UDP, multiplexed)
+
+volumes:
+  mysql-data:

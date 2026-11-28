@@ -1,0 +1,96 @@
+# ==============================================================================
+# NearByt Production Docker Compose Stack
+# Run with: docker compose -f docker-compose.prod.yml --env-file .env up -d
+# ==============================================================================
+
+name: nearbyt-prod
+
+services:
+  # ----------------------------------------------------------------------------
+  # Gateway / Edge Reverse Proxy (Unified Domain & Rate Limiting)
+  # ----------------------------------------------------------------------------
+  gateway:
+    image: nginx:1.27-alpine
+    container_name: nearbyt-gateway
+    restart: unless-stopped
+    ports:
+      - "${PORT:-80}:80"
+    volumes:
+      - ./nginx/gateway.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      frontend:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    networks:
+      - nearbyt-network
+
+  # ----------------------------------------------------------------------------
+  # Frontend SPA Container (Nginx + Pre-built React Assets)
+  # ----------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ""
+    container_name: nearbyt-frontend
+    restart: unless-stopped
+    networks:
+      - nearbyt-network
+
+  # ----------------------------------------------------------------------------
+  # Backend API Container (FastAPI + SQLAlchemy + Alembic)
+  # ----------------------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: nearbyt-backend
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: mysql+pymysql://${MYSQL_USER}:${MYSQL_PASSWORD}@mysql:3306/${MYSQL_DATABASE}?charset=utf8mb4
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set and >= 32 characters}
+      JWT_TTL_MINUTES: ${JWT_TTL_MINUTES:-720}
+      LIVEKIT_URL: ${LIVEKIT_URL:?LIVEKIT_URL must be set (e.g. wss://project.livekit.cloud)}
+      LIVEKIT_API_URL: ${LIVEKIT_API_URL:-}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?LIVEKIT_API_KEY must be set}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET must be set}
+      LIVEKIT_TOKEN_TTL_SECONDS: ${LIVEKIT_TOKEN_TTL_SECONDS:-600}
+      CORS_ORIGINS: '["${APP_ORIGIN:-http://localhost}"]'
+      MEETING_RETENTION_DAYS: ${MEETING_RETENTION_DAYS:-30}
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks:
+      - nearbyt-network
+
+  # ----------------------------------------------------------------------------
+  # MySQL 8.4 Production Database
+  # ----------------------------------------------------------------------------
+  mysql:
+    image: mysql:8.4
+    container_name: nearbyt-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-nearbyt}
+      MYSQL_USER: ${MYSQL_USER:-nearbyt}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD must be set}
+    volumes:
+      - mysql-prod-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p$$MYSQL_ROOT_PASSWORD"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    networks:
+      - nearbyt-network
+
+networks:
+  nearbyt-network:
+    driver: bridge
+
+volumes:
+  mysql-prod-data:
