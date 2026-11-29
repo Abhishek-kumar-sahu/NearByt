@@ -74,6 +74,11 @@ class RateLimiter:
             if len(hits) >= self.limit:
                 raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many attempts, try again later")
             hits.append(now)
+            # Periodically prune expired empty buckets to bound memory usage
+            if len(self._hits) > 1024:
+                stale = [k for k, v in self._hits.items() if not v or now - v[-1] > self.window]
+                for k in stale:
+                    del self._hits[k]
 
 
 login_limiter = RateLimiter(limit=10, window_seconds=300)

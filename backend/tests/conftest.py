@@ -40,6 +40,7 @@ def lk_calls(monkeypatch):
     calls = []
     monkeypatch.setattr(livekit_service, "remove_participant", lambda *a: calls.append(("remove", *a)))
     monkeypatch.setattr(livekit_service, "mute_track", lambda *a: calls.append(("mute", *a)))
+    monkeypatch.setattr(livekit_service, "mute_all_microphones", lambda *a: (calls.append(("mute_all", *a)), 2)[1])
     monkeypatch.setattr(livekit_service, "delete_room", lambda *a: calls.append(("delete", *a)))
     return calls
 

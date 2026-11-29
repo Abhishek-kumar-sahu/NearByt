@@ -42,4 +42,14 @@ export default defineConfig({
     },
   },
   worker: { format: 'es' },
+  build: {
+    rolldownOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/livekit-client') || id.includes('node_modules/@livekit')) return 'livekit'
+          if (id.includes('node_modules/framer-motion') || id.includes('node_modules/lucide-react')) return 'ui-vendor'
+        },
+      },
+    },
+  },
 })

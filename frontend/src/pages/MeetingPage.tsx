@@ -13,10 +13,14 @@ import {
 } from 'livekit-client'
 import E2EEWorker from 'livekit-client/e2ee-worker?worker'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { Logo, hueFor, initials } from '@/components/brand'
 import { FullPageSpinner, useAuth } from '@/lib/auth'
 import { api, ApiError, type JoinInfo, type Meeting } from '@/lib/api'
 import { MeetingKeyManager, secretFromHash, secretStore, type KeyStatus } from '@/lib/e2ee'
+import { loadMediaPrefs, saveMediaPrefs, type MediaSettingsPrefs } from '@/lib/mediaPrefs'
+import { useVideoFit } from '@/lib/useVideoFit'
+import { MediaSettingsDialog } from '@/meeting/MediaSettings'
 import { MeetingRoom } from '@/meeting/MeetingRoom'
 
 export type Prefs = { mic: boolean; cam: boolean }
@@ -56,46 +60,73 @@ export default function MeetingPage() {
     void sessionRef.current?.room.disconnect()
   }, [])
 
+  const joiningRef = useRef(false)
+
   const join = async (prefs: Prefs) => {
-    const info = await api.join(code)
-    // A loopback LiveKit URL only works on the machine running the server; say so instead of a vague failure.
-    const isLoopback = (h: string) => ['localhost', '127.0.0.1', '[::1]'].includes(h)
-    if (isLoopback(new URL(info.livekit_url).hostname) && !isLoopback(window.location.hostname)) {
-      throw new ApiError(0, 'This NearByt server’s meeting media service (LiveKit) is only reachable from the host computer. The host needs to configure a public LiveKit URL (e.g. LiveKit Cloud) before others can join.')
+    if (joiningRef.current) return
+    joiningRef.current = true
+    try {
+      const km = new MeetingKeyManager({
+        code, secret: secret!, isHost: meeting?.is_host ?? false, onStatus: setStatus,
+      })
+      // Derive epoch-0 / ECDH keys in parallel with the backend /join token request
+      const [info] = await Promise.all([api.join(code), km.init()])
+      km.setRequiredEpoch(info.key_epoch)
+      // A loopback LiveKit URL only works on the machine running the server; say so instead of a vague failure.
+      const isLoopback = (h: string) => ['localhost', '127.0.0.1', '[::1]'].includes(h)
+      if (isLoopback(new URL(info.livekit_url).hostname) && !isLoopback(window.location.hostname)) {
+        throw new ApiError(0, 'This NearByt server’s meeting media service (LiveKit) is only reachable from the host computer. The host needs to configure a public LiveKit URL (e.g. LiveKit Cloud) before others can join.')
+      }
+      const mp = loadMediaPrefs()
+      const room = new Room({
+        // Pick the received video layer by real device pixels, so HiDPI screens get sharp video.
+        adaptiveStream: { pixelDensity: 'screen' },
+        dynacast: true,
+        audioCaptureDefaults: {
+          ...(mp.audioDeviceId ? { deviceId: mp.audioDeviceId } : {}),
+          noiseSuppression: mp.noiseSuppression,
+          echoCancellation: mp.echoCancellation,
+          autoGainControl: mp.autoGainControl,
+        },
+        videoCaptureDefaults: {
+          ...(mp.videoDeviceId ? { deviceId: mp.videoDeviceId } : {}),
+          resolution: mp.lowBandwidth ? VideoPresets.h360.resolution : VideoPresets.h1080.resolution,
+        },
+        publishDefaults: {
+          videoEncoding: mp.lowBandwidth ? VideoPresets.h360.encoding : VideoPresets.h1080.encoding,
+          videoSimulcastLayers: mp.lowBandwidth ? [VideoPresets.h180, VideoPresets.h360] : [VideoPresets.h360, VideoPresets.h720],
+        },
+        // `encryption` (not the deprecated `e2ee`) also encrypts data-channel messages such as chat.
+        encryption: { keyProvider: km.keyProvider, worker: new E2EEWorker() },
+      })
+      if (mp.speakerDeviceId) {
+        void room.switchActiveDevice('audiooutput', mp.speakerDeviceId).catch(() => {})
+      }
+      await room.setE2EEEnabled(true)
+      room.on(RoomEvent.Disconnected, (reason) => {
+        km.stop()
+        setSession(null)
+        setEnded(describeDisconnect(reason))
+      })
+      const livekitUrl =
+        window.location.protocol === 'https:' &&
+        (info.livekit_url.includes('127.0.0.1') || info.livekit_url.includes('localhost'))
+          ? `wss://${window.location.host}`
+          : info.livekit_url
+      await room.connect(livekitUrl, info.token)
+      await km.start(room)
+      Object.assign(window, { __nearbyt: { room, km }, __vyntra: { room, km } })
+      setEnded(null)
+      setSession({ room, km, info, prefs }) // prefs are applied once the meeting key is ready
+    } finally {
+      joiningRef.current = false
     }
-    const km = new MeetingKeyManager({
-      code, secret: secret!, requiredEpoch: info.key_epoch, isHost: info.is_host, onStatus: setStatus,
-    })
-    await km.init()
-    const room = new Room({
-      // Pick the received video layer by real device pixels, so HiDPI screens get sharp video.
-      adaptiveStream: { pixelDensity: 'screen' },
-      dynacast: true,
-      videoCaptureDefaults: { resolution: VideoPresets.h1080.resolution },
-      publishDefaults: {
-        videoEncoding: VideoPresets.h1080.encoding,
-        videoSimulcastLayers: [VideoPresets.h360, VideoPresets.h720], // lighter layers for small tiles / weak links
-      },
-      // `encryption` (not the deprecated `e2ee`) also encrypts data-channel messages such as chat.
-      encryption: { keyProvider: km.keyProvider, worker: new E2EEWorker() },
-    })
-    await room.setE2EEEnabled(true)
-    room.on(RoomEvent.Disconnected, (reason) => {
-      km.stop()
-      setSession(null)
-      setEnded(describeDisconnect(reason))
-    })
-    const livekitUrl =
-      window.location.protocol === 'https:' &&
-      (info.livekit_url.includes('127.0.0.1') || info.livekit_url.includes('localhost'))
-        ? `wss://${window.location.host}`
-        : info.livekit_url
-    await room.connect(livekitUrl, info.token)
-    await km.start(room)
-    Object.assign(window, { __nearbyt: { room, km }, __vyntra: { room, km } })
-    setEnded(null)
-    setSession({ room, km, info, prefs }) // prefs are applied once the meeting key is ready
   }
+
+  const joinRef = useRef(join)
+  useEffect(() => {
+    joinRef.current = join
+  })
 
   const handleStartJoin = async (prefs: Prefs) => {
     if (meeting?.is_host) {
@@ -126,30 +157,47 @@ export default function MeetingPage() {
   useEffect(() => {
     if (!waiting || !savedPrefs) return
     let active = true
+    let inFlight = false
 
     const poll = async () => {
+      if (!active || inFlight || document.hidden) return
+      inFlight = true
       try {
         const req = await api.myJoinRequest(code)
         if (!active) return
         if (req.status === 'admitted') {
+          active = false
           setWaiting(false)
-          await join(savedPrefs)
+          try {
+            await joinRef.current(savedPrefs)
+          } catch (joinErr) {
+            setError(joinErr instanceof ApiError ? joinErr : new ApiError(0, 'Couldn’t connect to the meeting server. Please try again.'))
+          }
         } else if (req.status === 'rejected') {
+          active = false
           setWaiting(false)
           setRejected(true)
         }
       } catch (e) {
         if (!active) return
         if (e instanceof ApiError && (e.status === 404 || e.status === 410)) {
+          active = false
           setWaiting(false)
           setError(e)
         }
+      } finally {
+        inFlight = false
       }
     }
 
+    const onVisibility = () => {
+      if (!document.hidden) void poll()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
     const timer = setInterval(poll, 2000)
     return () => {
       active = false
+      document.removeEventListener('visibilitychange', onVisibility)
       clearInterval(timer)
     }
   }, [waiting, savedPrefs, code])
@@ -283,19 +331,42 @@ function describeDisconnect(reason?: DisconnectReason): Ended {
 }
 
 function Lobby({ meeting, ended, onJoin }: { meeting: Meeting; ended: Ended | null; onJoin: (p: Prefs) => Promise<unknown> }) {
-  const { user } = useAuth()
+  const { user, setUser } = useAuth()
+  const [nameDraft, setNameDraft] = useState(user?.display_name ?? '')
   const [prefs, setPrefs] = useState<Prefs>({ mic: false, cam: false }) // devices stay off until the user opts in
+  const [mediaPrefs, setMediaPrefs] = useState<MediaSettingsPrefs>(() => loadMediaPrefs())
   const [preview, setPreview] = useState<LocalVideoTrack | null>(null)
   const [deviceError, setDeviceError] = useState('')
   const [joining, setJoining] = useState(false)
   const [acquiring, setAcquiring] = useState(false) // waiting on a camera/mic permission prompt
   const [joinError, setJoinError] = useState('')
   const videoRef = useRef<HTMLVideoElement>(null)
+  const [setPreviewBox, containPreview, onPreviewMetrics] = useVideoFit(false)
 
   useEffect(() => {
     if (preview && videoRef.current) preview.attach(videoRef.current)
     return () => void preview?.stop()
   }, [preview])
+
+  const handleMediaPrefsChange = async (next: MediaSettingsPrefs) => {
+    const camChanged = next.videoDeviceId !== mediaPrefs.videoDeviceId || next.lowBandwidth !== mediaPrefs.lowBandwidth
+    setMediaPrefs(next)
+    saveMediaPrefs(next)
+    if (preview && camChanged) {
+      preview.stop()
+      try {
+        setPreview(
+          await createLocalVideoTrack({
+            ...(next.videoDeviceId ? { deviceId: next.videoDeviceId } : {}),
+            resolution: next.lowBandwidth ? VideoPresets.h360.resolution : VideoPresets.h1080.resolution,
+          }),
+        )
+      } catch {
+        setPreview(null)
+        setPrefs((p) => ({ ...p, cam: false }))
+      }
+    }
+  }
 
   const toggleCam = async () => {
     setDeviceError('')
@@ -306,7 +377,12 @@ function Lobby({ meeting, ended, onJoin }: { meeting: Meeting; ended: Ended | nu
     }
     setAcquiring(true)
     try {
-      setPreview(await createLocalVideoTrack({ resolution: VideoPresets.h1080.resolution }))
+      setPreview(
+        await createLocalVideoTrack({
+          ...(mediaPrefs.videoDeviceId ? { deviceId: mediaPrefs.videoDeviceId } : {}),
+          resolution: mediaPrefs.lowBandwidth ? VideoPresets.h360.resolution : VideoPresets.h1080.resolution,
+        }),
+      )
       setPrefs((p) => ({ ...p, cam: true }))
     } catch {
       setDeviceError('Camera unavailable or permission denied. You can still join without video.')
@@ -321,7 +397,14 @@ function Lobby({ meeting, ended, onJoin }: { meeting: Meeting; ended: Ended | nu
     setAcquiring(true)
     try {
       // Ask permission now (user-initiated); the stream itself is published only after joining.
-      const s = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const s = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          ...(mediaPrefs.audioDeviceId ? { deviceId: { exact: mediaPrefs.audioDeviceId } } : {}),
+          noiseSuppression: mediaPrefs.noiseSuppression,
+          echoCancellation: mediaPrefs.echoCancellation,
+          autoGainControl: mediaPrefs.autoGainControl,
+        },
+      })
       s.getTracks().forEach((t) => t.stop())
       setPrefs((p) => ({ ...p, mic: true }))
     } catch {
@@ -337,6 +420,10 @@ function Lobby({ meeting, ended, onJoin }: { meeting: Meeting; ended: Ended | nu
     preview?.stop()
     setPreview(null)
     try {
+      const trimmed = nameDraft.trim()
+      if (trimmed && user && trimmed !== user.display_name) {
+        setUser(await api.updateMe(trimmed))
+      }
       await onJoin(prefs)
     } catch (e) {
       setJoinError(e instanceof ApiError ? e.message : 'Couldn’t connect to the meeting server. Please try again.')
@@ -352,11 +439,35 @@ function Lobby({ meeting, ended, onJoin }: { meeting: Meeting; ended: Ended | nu
         </Link>
       </header>
       <main className="mx-auto grid max-w-6xl items-center gap-10 px-4 py-8 sm:px-6 lg:grid-cols-[1.4fr_1fr]">
-        <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="relative aspect-video overflow-hidden rounded-2xl border border-border bg-card">
+        <motion.div
+          ref={setPreviewBox}
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="relative aspect-video overflow-hidden rounded-2xl border border-border bg-card"
+        >
           {preview ? (
-            <video ref={videoRef} className="size-full -scale-x-100 object-cover" muted playsInline aria-label="Your camera preview" />
+            <video
+              ref={videoRef}
+              onLoadedMetadata={onPreviewMetrics}
+              onResize={onPreviewMetrics}
+              className={`size-full -scale-x-100 ${containPreview ? 'object-contain' : 'object-cover object-[center_20%]'}`}
+              muted
+              playsInline
+              aria-label="Your camera preview"
+            />
           ) : (
-            <div className="grid size-full place-items-center text-sm text-muted-foreground">Camera is off</div>
+            <div className="grid size-full place-items-center">
+              <div className="flex flex-col items-center gap-3">
+                <span
+                  className="grid size-20 place-items-center rounded-full text-2xl font-semibold"
+                  style={{ background: `oklch(0.42 0.08 ${hueFor(String(user?.id ?? '0'))})` }}
+                  aria-hidden
+                >
+                  {initials(user?.display_name || '?')}
+                </span>
+                <span className="text-sm text-muted-foreground">Camera is off</span>
+              </div>
+            </div>
           )}
           <div className="absolute inset-x-0 bottom-4 flex justify-center gap-3">
             <Button size="icon-lg" variant={prefs.mic ? 'secondary' : 'destructive'} className="rounded-full" onClick={toggleMic} aria-pressed={prefs.mic} aria-label={prefs.mic ? 'Turn microphone off' : 'Turn microphone on'}>
@@ -365,6 +476,7 @@ function Lobby({ meeting, ended, onJoin }: { meeting: Meeting; ended: Ended | nu
             <Button size="icon-lg" variant={prefs.cam ? 'secondary' : 'destructive'} className="rounded-full" onClick={toggleCam} aria-pressed={prefs.cam} aria-label={prefs.cam ? 'Turn camera off' : 'Turn camera on'}>
               {prefs.cam ? <Video /> : <VideoOff />}
             </Button>
+            <MediaSettingsDialog compact prefs={mediaPrefs} onChange={(next) => void handleMediaPrefsChange(next)} />
           </div>
         </motion.div>
 
@@ -384,10 +496,34 @@ function Lobby({ meeting, ended, onJoin }: { meeting: Meeting; ended: Ended | nu
           </p>
           {deviceError && <p className="mt-4 text-sm text-destructive" role="alert">{deviceError}</p>}
           {joinError && <p className="mt-4 text-sm text-destructive" role="alert">{joinError}</p>}
-          {(!ended || ended.canRejoin) && (
-            <Button size="lg" className="mt-8 w-full sm:w-auto" onClick={join} disabled={joining || acquiring}>
-              {joining && <Loader2 className="animate-spin" aria-hidden />}
-              {joining ? 'Joining…' : ended ? 'Rejoin' : `Join as ${user?.display_name}`}
+          {(!ended || ended.canRejoin) ? (
+            <div className="mt-6 space-y-4">
+              <div>
+                <label htmlFor="nb-display-name" className="mb-1.5 block text-xs font-medium text-muted-foreground">
+                  Display name
+                </label>
+                <Input
+                  id="nb-display-name"
+                  value={nameDraft}
+                  onChange={(e) => setNameDraft(e.target.value)}
+                  maxLength={80}
+                  placeholder="Your name"
+                  className="h-10 max-w-xs"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <Button size="lg" className="w-full sm:w-auto" onClick={join} disabled={joining || acquiring || !nameDraft.trim()}>
+                  {joining && <Loader2 className="animate-spin" aria-hidden />}
+                  {joining ? 'Joining…' : ended ? 'Rejoin' : `Join as ${nameDraft.trim() || user?.display_name}`}
+                </Button>
+                <span className="text-xs text-muted-foreground">
+                  {prefs.mic ? 'Mic on' : 'Mic muted'} · {prefs.cam ? 'Camera on' : 'Camera off'}
+                </span>
+              </div>
+            </div>
+          ) : (
+            <Button asChild variant="secondary" size="lg" className="mt-6">
+              <Link to="/app">Back to dashboard</Link>
             </Button>
           )}
         </div>

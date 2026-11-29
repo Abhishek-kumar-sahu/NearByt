@@ -56,6 +56,11 @@ class MeetingOut(BaseModel):
     created_at: datetime
     ended_at: datetime | None
     key_epoch: int
+    is_locked: bool = False
+
+
+class LockIn(BaseModel):
+    locked: bool
 
 
 class JoinOut(BaseModel):

@@ -1,11 +1,12 @@
 import logging
 import secrets
 import string
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app import livekit_service
 from app.config import get_settings
@@ -15,6 +16,7 @@ from app.schemas import (
     EpochOut,
     JoinOut,
     JoinRequestOut,
+    LockIn,
     MeetingCreate,
     MeetingOut,
     MuteIn,
@@ -37,10 +39,16 @@ def identity_of(user_id: int) -> str:
     return str(user_id)
 
 
-def _out(m: Meeting, user: User) -> MeetingOut:
+def _out(m: Meeting, user: User, *, host_name: str | None = None) -> MeetingOut:
     return MeetingOut(
-        code=m.code, title=m.title, host_name=m.host.display_name, is_host=m.host_id == user.id,
-        created_at=m.created_at, ended_at=m.ended_at, key_epoch=m.key_epoch,
+        code=m.code,
+        title=m.title,
+        host_name=host_name if host_name is not None else m.host.display_name,
+        is_host=m.host_id == user.id,
+        created_at=m.created_at,
+        ended_at=m.ended_at,
+        key_epoch=m.key_epoch,
+        is_locked=m.is_locked,
     )
 
 
@@ -56,17 +64,22 @@ def _req_out(r: JoinRequest, code: str, user: User) -> JoinRequestOut:
     )
 
 
-def _load(code: str, user: User, db: Session) -> Meeting:
+def _load(code: str, user: User, db: Session, *, load_host: bool = False) -> Meeting:
     """Authorization gate shared by every per-meeting endpoint."""
     lookup_limiter.check(f"lookup:{user.id}")
-    meeting = db.scalar(select(Meeting).where(Meeting.code == code.lower()))
+    stmt = select(Meeting).where(Meeting.code == code.lower())
+    if load_host:
+        stmt = stmt.options(joinedload(Meeting.host))
+    meeting = db.scalar(stmt)
     if meeting is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Meeting not found")
-    removed = db.scalar(
-        select(MeetingRemoval.id).where(MeetingRemoval.meeting_id == meeting.id, MeetingRemoval.user_id == user.id)
-    )
-    if removed:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "You were removed from this meeting by the host")
+    # Hosts cannot be removed from their own meeting, so skip the removal lookup for them.
+    if meeting.host_id != user.id:
+        removed = db.scalar(
+            select(MeetingRemoval.id).where(MeetingRemoval.meeting_id == meeting.id, MeetingRemoval.user_id == user.id)
+        )
+        if removed:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "You were removed from this meeting by the host")
     return meeting
 
 
@@ -93,7 +106,7 @@ def create_meeting(body: MeetingCreate, user: User = Depends(current_user), db: 
         db.add(meeting)
         try:
             db.commit()
-            return _out(meeting, user)
+            return _out(meeting, user, host_name=user.display_name)
         except IntegrityError:
             db.rollback()
     raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Could not allocate a meeting code")
@@ -102,17 +115,18 @@ def create_meeting(body: MeetingCreate, user: User = Depends(current_user), db: 
 @router.get("", response_model=list[MeetingOut])
 def my_meetings(user: User = Depends(current_user), db: Session = Depends(get_db)):
     rows = db.scalars(select(Meeting).where(Meeting.host_id == user.id).order_by(Meeting.created_at.desc()).limit(50))
-    return [_out(m, user) for m in rows]
+    return [_out(m, user, host_name=user.display_name) for m in rows]
 
 
 @router.get("/{code}", response_model=MeetingOut)
 def get_meeting(code: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return _out(_load(code, user, db), user)
+    return _out(_load(code, user, db, load_host=True), user)
 
 
 @router.post("/{code}/requests", response_model=JoinRequestOut)
 def request_to_join(code: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     """Participant submits a request to join the meeting (or checks their existing request)."""
+    t0 = time.perf_counter()
     meeting = _load(code, user, db)
     if meeting.ended_at:
         raise HTTPException(status.HTTP_410_GONE, "This meeting has ended")
@@ -136,24 +150,31 @@ def request_to_join(code: str, user: User = Depends(current_user), db: Session =
         if req.status == "rejected":
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Your request to join this meeting was declined by the host")
         if req.status == "cancelled":
+            if meeting.is_locked:
+                raise HTTPException(status.HTTP_403_FORBIDDEN, "This meeting is locked by the host")
+            now = utcnow()
             req.status = "waiting"
-            req.created_at = utcnow()
-            req.updated_at = utcnow()
+            req.created_at = now
+            req.updated_at = now
             db.commit()
-            db.refresh(req)
+            log.info("waiting_room_reentry meeting=%s user=%s duration_ms=%.2f", meeting.code, user.id, (time.perf_counter() - t0) * 1000)
             return _req_out(req, meeting.code, user)
 
+    if meeting.is_locked:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "This meeting is locked by the host")
+
+    now = utcnow()
     new_req = JoinRequest(
         meeting_id=meeting.id,
         user_id=user.id,
         status="waiting",
-        created_at=utcnow(),
-        updated_at=utcnow(),
+        created_at=now,
+        updated_at=now,
     )
     db.add(new_req)
     try:
         db.commit()
-        db.refresh(new_req)
+        log.info("waiting_room_entry meeting=%s user=%s duration_ms=%.2f", meeting.code, user.id, (time.perf_counter() - t0) * 1000)
         return _req_out(new_req, meeting.code, user)
     except IntegrityError:
         db.rollback()
@@ -230,7 +251,8 @@ def list_waiting_participants(code: str, user: User = Depends(current_user), db:
 def admit_participant(
     code: str, request_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)
 ):
-    """Host-only: admit a waiting participant."""
+    """Host-only: admit a waiting participant atomically."""
+    t0 = time.perf_counter()
     meeting = _load_as_host(code, user, db)
     row = db.execute(
         select(JoinRequest, User)
@@ -244,10 +266,24 @@ def admit_participant(
         raise HTTPException(status.HTTP_409_CONFLICT, "Participant cancelled their request")
     if r.status == "rejected":
         raise HTTPException(status.HTTP_409_CONFLICT, "Participant was already rejected")
-    r.status = "admitted"
-    r.updated_at = utcnow()
-    db.commit()
-    db.refresh(r)
+    if r.status != "admitted":
+        now = utcnow()
+        res = db.execute(
+            update(JoinRequest)
+            .where(JoinRequest.id == request_id, JoinRequest.meeting_id == meeting.id, JoinRequest.status == "waiting")
+            .values(status="admitted", updated_at=now)
+        )
+        db.commit()
+        if res.rowcount == 0:
+            db.refresh(r)
+            if r.status == "cancelled":
+                raise HTTPException(status.HTTP_409_CONFLICT, "Participant cancelled their request")
+            if r.status == "rejected":
+                raise HTTPException(status.HTTP_409_CONFLICT, "Participant was already rejected")
+        else:
+            r.status = "admitted"
+            r.updated_at = now
+    log.info("host_admit meeting=%s request_id=%d duration_ms=%.2f", meeting.code, request_id, (time.perf_counter() - t0) * 1000)
     return WaitingParticipantOut(
         request_id=r.id,
         user_id=u.id,
@@ -271,10 +307,10 @@ def reject_participant(
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Waiting request not found")
     r, u = row
-    r.status = "rejected"
-    r.updated_at = utcnow()
-    db.commit()
-    db.refresh(r)
+    if r.status != "rejected":
+        r.status = "rejected"
+        r.updated_at = utcnow()
+        db.commit()
     return WaitingParticipantOut(
         request_id=r.id,
         user_id=u.id,
@@ -312,6 +348,7 @@ def reject_all_waiting(code: str, user: User = Depends(current_user), db: Sessio
 
 @router.post("/{code}/join", response_model=JoinOut)
 def join_meeting(code: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    t0 = time.perf_counter()
     meeting = _load(code, user, db)
     if meeting.ended_at:
         raise HTTPException(status.HTTP_410_GONE, "This meeting has ended")
@@ -327,7 +364,7 @@ def join_meeting(code: str, user: User = Depends(current_user), db: Session = De
             )
     s = get_settings()
     token = livekit_service.room_token(room=meeting.code, identity=identity_of(user.id), name=user.display_name)
-    log.info("join token issued meeting=%s user=%s", meeting.code, user.id)  # never log the token itself
+    log.info("join token issued meeting=%s user=%s duration_ms=%.2f", meeting.code, user.id, (time.perf_counter() - t0) * 1000)  # never log the token itself
     return JoinOut(
         livekit_url=s.livekit_url, token=token, identity=identity_of(user.id), is_host=meeting.host_id == user.id,
         key_epoch=meeting.key_epoch, host_identity=identity_of(meeting.host_id),
@@ -364,6 +401,24 @@ def mute_participant(
 ):
     meeting = _load_as_host(code, user, db)
     livekit_service.mute_track(meeting.code, identity, body.track_sid)
+
+
+@router.post("/{code}/mute-all")
+def mute_all_participants(code: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Host-only: mute all non-host participants' microphones in the room."""
+    meeting = _load_as_host(code, user, db)
+    muted = livekit_service.mute_all_microphones(meeting.code, identity_of(user.id))
+    return {"muted": muted}
+
+
+@router.post("/{code}/lock", response_model=MeetingOut)
+def set_meeting_lock(code: str, body: LockIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Host-only: lock or unlock the meeting against new join requests."""
+    meeting = _load_as_host(code, user, db)
+    if meeting.is_locked != body.locked:
+        meeting.is_locked = body.locked
+        db.commit()
+    return _out(meeting, user, host_name=user.display_name)
 
 
 @router.post("/{code}/rotate-key", response_model=EpochOut)

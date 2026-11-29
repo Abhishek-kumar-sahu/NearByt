@@ -1,9 +1,10 @@
-import { AudioTrack, isTrackReference, useIsMuted, useIsSpeaking, useTracks, VideoTrack, type TrackReference, type TrackReferenceOrPlaceholder } from '@livekit/components-react'
-import { useLayoutEffect, useState, type CSSProperties } from 'react'
-import { Track } from 'livekit-client'
-import { MicOff, MonitorUp, ShieldAlert } from 'lucide-react'
+import { AudioTrack, isTrackReference, useIsMuted, useIsSpeaking, useRoomContext, useTracks, VideoTrack, type TrackReference, type TrackReferenceOrPlaceholder } from '@livekit/components-react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { RoomEvent, Track, type Participant, type Room } from 'livekit-client'
+import { Hand, MicOff, MonitorUp, Pin, PinOff, ShieldAlert } from 'lucide-react'
 import { useLocalParticipant } from '@livekit/components-react'
 import { hueFor, initials } from '@/components/brand'
+import { useVideoFit } from '@/lib/useVideoFit'
 import { cn } from '@/lib/utils'
 
 /**
@@ -12,7 +13,23 @@ import { cn } from '@/lib/utils'
  */
 const isSafe = (t: TrackReferenceOrPlaceholder) => t.participant.isLocal || !t.publication || t.publication.isEncrypted
 
-export function ParticipantTile({ trackRef, className, featured, style }: { trackRef: TrackReferenceOrPlaceholder; className?: string; featured?: boolean; style?: CSSProperties }) {
+export function ParticipantTile({
+  trackRef,
+  className,
+  featured,
+  pinned,
+  handRaised,
+  onTogglePin,
+  style,
+}: {
+  trackRef: TrackReferenceOrPlaceholder
+  className?: string
+  featured?: boolean
+  pinned?: boolean
+  handRaised?: boolean
+  onTogglePin?: () => void
+  style?: CSSProperties
+}) {
   const p = trackRef.participant
   const isScreen = trackRef.source === Track.Source.ScreenShare
   const speaking = useIsSpeaking(p)
@@ -23,9 +40,11 @@ export function ParticipantTile({ trackRef, className, featured, style }: { trac
   // Like Meet: presenters don't see their own share (rendering it in a shared tab/window recurses endlessly).
   const ownScreen = isScreen && p.isLocal
   const showVideo = safe && isTrackReference(trackRef) && !videoMuted && !ownScreen
+  const [setFitBox, containVideo, onVideoMetrics] = useVideoFit(isScreen || !!featured)
 
   return (
     <div
+      ref={setFitBox}
       className={cn(
         'group relative isolate grid min-h-0 place-items-center overflow-hidden rounded-2xl bg-card transition-shadow duration-200 [container-type:size]',
         speaking && !isScreen && 'ring-2 ring-primary',
@@ -39,7 +58,13 @@ export function ParticipantTile({ trackRef, className, featured, style }: { trac
       ) : showVideo ? (
         <VideoTrack
           trackRef={trackRef}
-          className={cn('size-full', isScreen || featured ? 'object-contain' : 'object-cover', p.isLocal && !isScreen && '-scale-x-100')}
+          onLoadedMetadata={onVideoMetrics}
+          onResize={onVideoMetrics}
+          className={cn(
+            'size-full',
+            containVideo ? 'object-contain' : 'object-cover object-[center_20%]',
+            p.isLocal && !isScreen && '-scale-x-100',
+          )}
         />
       ) : !safe ? (
         <div className="flex max-w-60 flex-col items-center gap-2 px-4 text-center text-sm text-muted-foreground">
@@ -55,8 +80,43 @@ export function ParticipantTile({ trackRef, className, featured, style }: { trac
           {initials(p.name || '?')}
         </div>
       )}
+      {onTogglePin && (
+        <button
+          type="button"
+          onClick={onTogglePin}
+          aria-label={pinned ? `Unpin ${name}` : `Pin ${name}`}
+          aria-pressed={pinned}
+          title={pinned ? 'Unpin' : 'Pin to stage'}
+          className={cn(
+            'absolute top-2 right-2 grid size-8 place-items-center rounded-full bg-black/55 text-white backdrop-blur-sm transition-opacity hover:bg-black/75 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+            pinned ? 'opacity-100 ring-1 ring-primary/70' : 'opacity-80 md:opacity-0 md:group-hover:opacity-100',
+          )}
+        >
+          {pinned ? <PinOff className="size-3.5 text-primary" aria-hidden /> : <Pin className="size-3.5" aria-hidden />}
+        </button>
+      )}
+      {(pinned || (handRaised && !isScreen)) && (
+        <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-1.5">
+          {pinned && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-black/55 px-2 py-0.5 text-[11px] font-medium text-primary backdrop-blur-sm">
+              <Pin className="size-3" aria-hidden /> Pinned
+            </span>
+          )}
+          {handRaised && !isScreen && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-black/65 px-2 py-0.5 text-[11px] font-medium text-chart-3 backdrop-blur-sm" aria-label={`${name} raised hand`}>
+              <Hand className="size-3" aria-hidden /> Hand
+            </span>
+          )}
+        </div>
+      )}
       <div className="absolute bottom-2 left-2 flex max-w-[calc(100%-1rem)] items-center gap-1.5 rounded-lg bg-black/55 px-2 py-1 text-xs backdrop-blur-sm">
-        {isScreen ? <MonitorUp className="size-3.5 shrink-0" aria-hidden /> : micMuted && <MicOff className="size-3.5 shrink-0 text-destructive" aria-label="Muted" />}
+        {isScreen ? (
+          <MonitorUp className="size-3.5 shrink-0" aria-hidden />
+        ) : micMuted ? (
+          <MicOff className="size-3.5 shrink-0 text-destructive" aria-label="Muted" />
+        ) : (
+          speaking && <span className="size-2 shrink-0 animate-pulse rounded-full bg-primary" aria-label="Speaking" />
+        )}
         <span className="truncate">{isScreen ? `${name} — screen` : name}</span>
       </div>
     </div>
@@ -97,8 +157,58 @@ function SafeAudioTrack({ trackRef }: { trackRef: TrackReference }) {
   return isSafe(trackRef) ? <AudioTrack trackRef={trackRef} /> : null
 }
 
-/** Responsive grid; when someone shares a screen, it takes the stage and cameras move to a strip. */
-export function Stage() {
+const SPEAKER_HOLD_MS = 1500
+
+/**
+ * Tracks the primary active speaker via LiveKit's RoomEvent.ActiveSpeakersChanged with hysteresis
+ * so brief interjections or rapid back-and-forth never cause constant layout jumping.
+ */
+function useActiveSpeakerId(room: Room): string | null {
+  const [speakerId, setSpeakerId] = useState<string | null>(null)
+  const lastSwitchRef = useRef(0)
+
+  useEffect(() => {
+    const onSpeakers = (speakers: Participant[]) => {
+      const top = speakers.find((s) => !s.isLocal) ?? speakers[0]
+      if (!top) return
+      const now = performance.now()
+      if (now - lastSwitchRef.current < SPEAKER_HOLD_MS) return
+      setSpeakerId((prev) => {
+        if (prev === top.identity) return prev
+        lastSwitchRef.current = now
+        return top.identity
+      })
+    }
+    const onDisconnect = (p: { identity: string }) => {
+      setSpeakerId((prev) => (prev === p.identity ? null : prev))
+    }
+    room.on(RoomEvent.ActiveSpeakersChanged, onSpeakers).on(RoomEvent.ParticipantDisconnected, onDisconnect)
+    return () => {
+      room.off(RoomEvent.ActiveSpeakersChanged, onSpeakers).off(RoomEvent.ParticipantDisconnected, onDisconnect)
+    }
+  }, [room])
+
+  return speakerId
+}
+
+/** Promotes the active speaker only when they would otherwise be below the fold / off-strip. */
+function orderWithActiveSpeaker(
+  items: TrackReferenceOrPlaceholder[],
+  speakerId: string | null,
+  visibleThreshold: number,
+): TrackReferenceOrPlaceholder[] {
+  if (!speakerId || items.length <= visibleThreshold) return items
+  const idx = items.findIndex((t) => t.participant.identity === speakerId)
+  if (idx <= 0 || idx < visibleThreshold) return items
+  const next = items.slice()
+  const [speaker] = next.splice(idx, 1)
+  next.unshift(speaker)
+  return next
+}
+
+/** Responsive Meet-style grid; screen shares or pinned participants take the stage with a side/bottom strip. */
+export function Stage({ mini = false, raisedHands }: { mini?: boolean; raisedHands?: Set<string> }) {
+  const room = useRoomContext()
   const tracks = useTracks(
     [
       { source: Track.Source.Camera, withPlaceholder: true },
@@ -106,23 +216,100 @@ export function Stage() {
     ],
     { onlySubscribed: false },
   )
+  const [pinKey, setPinKey] = useState<string | null>(null)
+  const activeSpeakerId = useActiveSpeakerId(room)
   const screens = tracks.filter((t) => t.source === Track.Source.ScreenShare)
   const cams = tracks.filter((t) => t.source === Track.Source.Camera)
-  const key = (t: TrackReferenceOrPlaceholder) => `${t.participant.identity}-${t.source}`
-  const [setGridEl, tile] = useMeetGrid(cams.length)
+  const keyOf = (t: TrackReferenceOrPlaceholder) => `${t.participant.identity}-${t.source}`
+  const allTiles = [...screens, ...cams]
 
-  if (screens.length) {
+  // Clear pin automatically if the pinned participant disconnects or stops sharing their screen
+  useEffect(() => {
+    const onDisconnect = (p: { identity: string }) => {
+      setPinKey((prev) => (prev && prev.startsWith(`${p.identity}-`) ? null : prev))
+    }
+    const onUnpublished = (pub: { source?: Track.Source }, p: { identity: string }) => {
+      if (pub.source === Track.Source.ScreenShare) {
+        setPinKey((prev) => (prev === `${p.identity}-${Track.Source.ScreenShare}` ? null : prev))
+      }
+    }
+    room.on(RoomEvent.ParticipantDisconnected, onDisconnect).on(RoomEvent.TrackUnpublished, onUnpublished)
+    return () => {
+      room.off(RoomEvent.ParticipantDisconnected, onDisconnect).off(RoomEvent.TrackUnpublished, onUnpublished)
+    }
+  }, [room])
+
+  // Manual pin always overrides active speaker / screen-share auto-priority
+  const pinnedTile = pinKey ? allTiles.find((t) => keyOf(t) === pinKey) ?? null : null
+  const featuredTile = pinnedTile ?? (screens.length > 0 ? screens[0] : null)
+  const isStageMode = mini || featuredTile !== null
+  const [setGridEl, tile] = useMeetGrid(isStageMode ? 0 : cams.length)
+
+  if (mini) {
+    const speakerTile = activeSpeakerId ? cams.find((t) => t.participant.identity === activeSpeakerId) ?? null : null
+    const remoteCam = cams.find((t) => !t.participant.isLocal) ?? null
+    const primary = featuredTile ?? speakerTile ?? remoteCam ?? cams[0]
     return (
-      <div className="flex h-full min-h-0 flex-col gap-3 lg:flex-row">
-        <ParticipantTile trackRef={screens[0]} featured className="min-h-0 flex-1" />
-        <div className="flex shrink-0 gap-3 overflow-auto lg:w-64 lg:flex-col">
-          {[...screens.slice(1), ...cams].map((t) => (
-            <ParticipantTile key={key(t)} trackRef={t} className="aspect-video w-48 shrink-0 lg:w-full" />
-          ))}
-        </div>
+      <div
+        className="size-full"
+        data-testid="participant-mini"
+        data-pinned-key={pinKey ?? ''}
+        data-active-speaker={activeSpeakerId ?? ''}
+      >
+        {primary && (
+          <ParticipantTile
+            trackRef={primary}
+            featured
+            handRaised={raisedHands?.has(primary.participant.identity)}
+            className="size-full"
+          />
+        )}
       </div>
     )
   }
+
+  if (featuredTile) {
+    const featuredKey = keyOf(featuredTile)
+    const rawStrip = allTiles.filter((t) => keyOf(t) !== featuredKey)
+    const strip = pinnedTile ? rawStrip : orderWithActiveSpeaker(rawStrip, activeSpeakerId, 3)
+    const isPinned = pinnedTile !== null && keyOf(pinnedTile) === featuredKey
+    return (
+      <div
+        className="flex h-full min-h-0 flex-col gap-3 lg:flex-row"
+        data-testid="participant-stage"
+        data-pinned-key={pinKey ?? ''}
+        data-active-speaker={activeSpeakerId ?? ''}
+      >
+        <ParticipantTile
+          trackRef={featuredTile}
+          featured
+          pinned={isPinned}
+          handRaised={raisedHands?.has(featuredTile.participant.identity)}
+          onTogglePin={() => setPinKey(isPinned ? null : featuredKey)}
+          className="min-h-0 flex-1"
+        />
+        {strip.length > 0 && (
+          <div className="flex shrink-0 gap-3 overflow-auto lg:w-52 lg:flex-col xl:w-64">
+            {strip.map((t) => {
+              const k = keyOf(t)
+              return (
+                <ParticipantTile
+                  key={k}
+                  trackRef={t}
+                  pinned={pinKey === k}
+                  handRaised={raisedHands?.has(t.participant.identity)}
+                  onTogglePin={() => setPinKey(pinKey === k ? null : k)}
+                  className="aspect-video w-44 shrink-0 sm:w-48 lg:w-full"
+                />
+              )
+            })}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const orderedCams = orderWithActiveSpeaker(cams, activeSpeakerId, Math.max(4, tile.cols * 2))
 
   return (
     <div
@@ -134,11 +321,24 @@ export function Stage() {
       )}
       data-testid="participant-grid"
       data-cols={tile.cols}
+      data-pinned-key={pinKey ?? ''}
+      data-active-speaker={activeSpeakerId ?? ''}
     >
       {tile.width > 0 &&
-        cams.map((t) => (
-          <ParticipantTile key={key(t)} trackRef={t} className="shrink-0" style={{ width: tile.width, height: tile.height }} />
-        ))}
+        orderedCams.map((t) => {
+          const k = keyOf(t)
+          return (
+            <ParticipantTile
+              key={k}
+              trackRef={t}
+              pinned={false}
+              handRaised={raisedHands?.has(t.participant.identity)}
+              onTogglePin={() => setPinKey(k)}
+              className="shrink-0"
+              style={{ width: tile.width, height: tile.height }}
+            />
+          )
+        })}
     </div>
   )
 }

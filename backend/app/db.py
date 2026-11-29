@@ -24,6 +24,7 @@ if not _is_sqlite:
         "pool_recycle": 1800,  # Recycle connections before MySQL wait_timeout
         "pool_size": 10,
         "max_overflow": 20,
+        "pool_timeout": 10,
     })
 
 engine = create_engine(_url, **_engine_kwargs)

@@ -11,6 +11,7 @@ export type Meeting = {
   created_at: string
   ended_at: string | null
   key_epoch: number
+  is_locked?: boolean
 }
 export type JoinInfo = {
   livekit_url: string
@@ -54,12 +55,17 @@ export const tokenStore = {
   },
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+const REQUEST_TIMEOUT_MS = 15_000
+const RETRYABLE_STATUSES = new Set([502, 503, 504])
+
+async function fetchWithTimeout(method: string, path: string, body?: unknown): Promise<Response> {
   const token = tokenStore.get()
-  let res: Response
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
   try {
-    res = await fetch(`${BASE}/api${path}`, {
+    return await fetch(`${BASE}/api${path}`, {
       method,
+      signal: controller.signal,
       headers: {
         'ngrok-skip-browser-warning': 'true',
         ...(body !== undefined && { 'Content-Type': 'application/json' }),
@@ -67,8 +73,34 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     })
-  } catch {
-    throw new ApiError(0, 'Can’t reach NearByt. Check your connection and try again.')
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  let res: Response
+  try {
+    res = await fetchWithTimeout(method, path, body)
+    // Retry idempotent GETs once after a short delay on transient gateway errors (502/503/504)
+    if (method === 'GET' && RETRYABLE_STATUSES.has(res.status)) {
+      await new Promise((r) => setTimeout(r, 400))
+      res = await fetchWithTimeout(method, path, body)
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError(0, 'NearByt took too long to respond. Check your connection and try again.')
+    }
+    if (method === 'GET') {
+      try {
+        await new Promise((r) => setTimeout(r, 400))
+        res = await fetchWithTimeout(method, path, body)
+      } catch {
+        throw new ApiError(0, 'Can’t reach NearByt. Check your connection and try again.')
+      }
+    } else {
+      throw new ApiError(0, 'Can’t reach NearByt. Check your connection and try again.')
+    }
   }
   if (res.status === 204) return undefined as T
   const data = await res.json().catch(() => ({}))
@@ -99,6 +131,8 @@ export const api = {
     request<{ key_epoch: number }>('POST', `/meetings/${code}/participants/${identity}/remove`),
   mute: (code: string, identity: string, track_sid: string) =>
     request<void>('POST', `/meetings/${code}/participants/${identity}/mute`, { track_sid }),
+  muteAll: (code: string) => request<{ muted: number }>('POST', `/meetings/${code}/mute-all`),
+  setLock: (code: string, locked: boolean) => request<Meeting>('POST', `/meetings/${code}/lock`, { locked }),
   rotateKey: (code: string) => request<{ key_epoch: number }>('POST', `/meetings/${code}/rotate-key`),
   end: (code: string) => request<void>('POST', `/meetings/${code}/end`),
   requestToJoin: (code: string) => request<JoinRequest>('POST', `/meetings/${code}/requests`),

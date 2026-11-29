@@ -117,13 +117,19 @@ export class MeetingKeyManager {
   /** Test hook (dev builds only): when true, ignore incoming key deliveries. */
   frozen = false
 
-  constructor(opts: { code: string; secret: string; requiredEpoch: number; isHost: boolean; onStatus: (s: KeyStatus) => void }) {
+  constructor(opts: { code: string; secret: string; requiredEpoch?: number; isHost: boolean; onStatus: (s: KeyStatus) => void }) {
     this.code = opts.code
     this.secretBytes = b64u.decode(opts.secret)
-    this.required = opts.requiredEpoch
+    this.required = opts.requiredEpoch ?? 0
     this.isHost = opts.isHost
     this.onStatus = opts.onStatus
     this.salt = `nearbyt/v1/${opts.code}`
+  }
+
+  /** Update required epoch once server join info arrives (allows init() to run in parallel with api.join()). */
+  setRequiredEpoch(epoch: number) {
+    this.required = Math.max(this.required, epoch)
+    this.emit()
   }
 
   /** Before connecting: derive epoch-0 key and our ephemeral ECDH identity. */
@@ -281,8 +287,12 @@ export class MeetingKeyManager {
         if (peer.epoch >= this.epoch || this.removed.has(peer.identity)) continue
         const existing = local.attributes[ATTR.wrapPrefix + peer.identity]
         if (existing) {
-          const w = JSON.parse(existing) as Wrap
-          if (w.e === this.epoch && w.to === peer.pubB64) continue
+          try {
+            const w = JSON.parse(existing) as Wrap
+            if (w.e === this.epoch && w.to === peer.pubB64) continue
+          } catch {
+            /* overwrite malformed wrap attribute */
+          }
         }
         const info = `wrap|${this.epoch}|${me}|${peer.identity}`
         const key = await wrapKeyFor(peer.shared, this.salt, info)

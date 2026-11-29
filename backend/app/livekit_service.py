@@ -39,11 +39,11 @@ def _api_url() -> str:
     return url.replace("wss://", "https://", 1).replace("ws://", "http://", 1)
 
 
-async def _run(op):
+async def _run(op, timeout: float = 10.0):
     s = get_settings()
     async with api.LiveKitAPI(_api_url(), s.livekit_api_key, s.livekit_api_secret) as lk:
         try:
-            await op(lk.room)
+            await asyncio.wait_for(op(lk.room), timeout=timeout)
         except api.TwirpError as e:
             if e.code != api.TwirpErrorCode.NOT_FOUND:  # participant already gone / room never started
                 raise
@@ -57,6 +57,27 @@ def remove_participant(room: str, identity: str) -> None:
 def mute_track(room: str, identity: str, track_sid: str) -> None:
     req = api.MuteRoomTrackRequest(room=room, identity=identity, track_sid=track_sid, muted=True)
     asyncio.run(_run(lambda rs: rs.mute_published_track(req)))
+
+
+def mute_all_microphones(room: str, exclude_identity: str) -> int:
+    """Mute every active non-host microphone track currently published in the LiveKit room."""
+    muted = 0
+
+    async def _op(rs):
+        nonlocal muted
+        res = await rs.list_participants(api.ListParticipantsRequest(room=room))
+        for p in res.participants:
+            if p.identity == exclude_identity:
+                continue
+            for t in p.tracks:
+                if t.source == api.TrackSource.MICROPHONE and not t.muted:
+                    await rs.mute_published_track(
+                        api.MuteRoomTrackRequest(room=room, identity=p.identity, track_sid=t.sid, muted=True)
+                    )
+                    muted += 1
+
+    asyncio.run(_run(_op))
+    return muted
 
 
 def delete_room(room: str) -> None:

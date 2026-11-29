@@ -205,3 +205,56 @@ def test_race_condition_admitting_cancelled_request(client, meeting_room):
     r = client.post(f"/api/meetings/{code}/waiting/{req['id']}/admit", headers=host_h)
     assert r.status_code == 409
     assert "cancelled" in r.json()["detail"]
+
+
+def test_duplicate_admit_is_idempotent(client, meeting_room):
+    code = meeting_room["code"]
+    host_h = meeting_room["host_h"]
+    guest1_h = meeting_room["guest1_h"]
+
+    req = client.post(f"/api/meetings/{code}/requests", headers=guest1_h).json()
+    r1 = client.post(f"/api/meetings/{code}/waiting/{req['id']}/admit", headers=host_h)
+    r2 = client.post(f"/api/meetings/{code}/waiting/{req['id']}/admit", headers=host_h)
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r2.json()["status"] == "admitted"
+
+
+def test_lock_meeting_blocks_new_requests_and_rejects_non_host(client, meeting_room):
+    code = meeting_room["code"]
+    host_h = meeting_room["host_h"]
+    guest1_h = meeting_room["guest1_h"]
+
+    # Non-host cannot lock or unlock
+    assert client.post(f"/api/meetings/{code}/lock", json={"locked": True}, headers=guest1_h).status_code == 403
+
+    # Host locks meeting
+    r_lock = client.post(f"/api/meetings/{code}/lock", json={"locked": True}, headers=host_h)
+    assert r_lock.status_code == 200
+    assert r_lock.json()["is_locked"] is True
+
+    # Guest cannot submit new join request while locked
+    r_req = client.post(f"/api/meetings/{code}/requests", headers=guest1_h)
+    assert r_req.status_code == 403
+    assert "locked" in r_req.json()["detail"]
+
+    # Host unlocks meeting; guest can now request to join
+    r_unlock = client.post(f"/api/meetings/{code}/lock", json={"locked": False}, headers=host_h)
+    assert r_unlock.status_code == 200
+    assert r_unlock.json()["is_locked"] is False
+    assert client.post(f"/api/meetings/{code}/requests", headers=guest1_h).status_code == 200
+
+
+def test_mute_all_requires_host_and_calls_livekit(client, meeting_room, lk_calls):
+    code = meeting_room["code"]
+    host_h = meeting_room["host_h"]
+    guest1_h = meeting_room["guest1_h"]
+
+    # Non-host cannot mute all
+    assert client.post(f"/api/meetings/{code}/mute-all", headers=guest1_h).status_code == 403
+
+    # Host mutes all
+    r = client.post(f"/api/meetings/{code}/mute-all", headers=host_h)
+    assert r.status_code == 200
+    assert r.json() == {"muted": 2}
+    assert ("mute_all", code, str(meeting_room["host"]["id"])) in lk_calls

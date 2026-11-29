@@ -1,5 +1,6 @@
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
@@ -10,7 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.db import get_db
+from app.db import engine, get_db
 from app.retention import purge_expired_meetings
 from app.routers import auth, meetings
 
@@ -25,6 +26,7 @@ async def lifespan(_: FastAPI):
     except Exception as exc:
         log.warning("Retention purge skipped during startup: %s", exc)
     yield
+    engine.dispose()
 
 
 app = FastAPI(title="NearByt API", version="1.0.0", lifespan=lifespan)
@@ -39,11 +41,20 @@ app.include_router(meetings.router)
 
 
 @app.middleware("http")
-async def security_headers(request, call_next):
+async def security_headers(request: Request, call_next):
+    t0 = time.perf_counter()
     response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Cache-Control"] = "no-store"
+    # Content-hashed Vite assets under /assets/ are immutable; keep HTML and API responses uncached.
+    if request.url.path.startswith("/assets/"):
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    else:
+        response.headers["Cache-Control"] = "no-store"
+    if request.url.path.startswith("/api/") and request.url.path != "/api/health":
+        log.info("api %s %s status=%d duration_ms=%.2f", request.method, request.url.path, response.status_code, elapsed_ms)
     return response
 
 
@@ -83,8 +94,12 @@ if _dist_dir:
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str):
-        file_path = os.path.join(_dist_dir, full_path)
-        if full_path and os.path.isfile(file_path):
+        file_path = os.path.abspath(os.path.join(_dist_dir, full_path))
+        if (
+            full_path
+            and os.path.commonpath([_dist_dir, file_path]) == _dist_dir
+            and os.path.isfile(file_path)
+        ):
             return FileResponse(file_path)
         index_file = os.path.join(_dist_dir, "index.html")
         if os.path.isfile(index_file):

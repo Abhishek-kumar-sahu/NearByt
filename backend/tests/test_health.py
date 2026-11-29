@@ -13,3 +13,5 @@ def test_api_health_check(client):
 def test_root_health_or_spa(client):
     r = client.get("/")
     assert r.status_code == 200
+    assert r.headers.get("x-frame-options") == "DENY"
+    assert r.headers.get("cache-control") == "no-store"
