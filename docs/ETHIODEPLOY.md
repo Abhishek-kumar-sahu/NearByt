@@ -1,107 +1,101 @@
-# Deploying NearByt on EthioDeploy
+# Deploying NearByt on EthioDeploy (Production Docker Guide)
 
-This guide details how to deploy NearByt to [EthioDeploy](https://ethiodeploy.com) as a production Python web service with a managed MySQL 8 database.
-
----
-
-## 1. Prerequisites
-
-1. An account on [EthioDeploy](https://ethiodeploy.com).
-2. A free account on [LiveKit Cloud](https://cloud.livekit.io/) (for WebRTC media relay).
-3. Your NearByt repository pushed to GitHub.
+This guide details how to deploy NearByt to [EthioDeploy](https://ethiodeploy.com) as a production Web Service using the repository's root multi-stage `Dockerfile` and a managed MySQL 8 database addon.
 
 ---
 
-## 2. Runtime & Architecture on EthioDeploy
+## 1. Why Docker Deployment on EthioDeploy?
 
-- **Python Runtime:** 3.12 (pinned via `.python-version` and `backend/.python-version`).
-- **Database:** Dedicated MySQL 8 addon on EthioDeploy.
-- **Port:** Dynamically assigned via `$PORT` environment variable.
-- **Reverse Proxy:** EthioDeploy terminates SSL (HTTPS) and automatically passes `X-Forwarded-For` and `X-Forwarded-Proto` to the application.
-- **Single Service Mode:** The FastAPI application serves both `/api/*` endpoints and the compiled React frontend SPA from `frontend/dist`.
+The previous build using Nixpacks failed with:
+```
+ERROR: nixpacks build failed (exit 1)
+Command: cd frontend && npm install && npm run build && cd ../backend && pip install -r requirements.txt
+Terminated with exit code 127
+```
+**Root Cause:** Nixpacks creates a single-stack buildpack container. Chaining directory switches and executing both `npm` and `pip` in different subdirectories failed because one of the toolchains was missing in that buildpack environment (exit 127 = command not found).
+
+**The Solution:** Use EthioDeploy's native **Docker builder** with the included multi-stage `Dockerfile`:
+- **Stage 1 (Node.js 22):** Deterministically compiles the React/TypeScript/Vite frontend into `dist/`.
+- **Stage 2 (Python 3.12):** Installs backend Python dependencies and packages the FastAPI app, Alembic migrations, and static assets into a lean, secure, unprivileged runtime container.
 
 ---
 
-## 3. Step-by-Step Deployment Guide
+## 2. EthioDeploy Web Service Settings
 
-### Step 1: Provision the MySQL Database on EthioDeploy
-1. Go to your project dashboard on EthioDeploy.
-2. Navigate to the **Addons** tab.
-3. Select **MySQL 8** and click **Create Addon**.
-4. EthioDeploy will create an isolated private MySQL instance and make `DATABASE_URL` (or discrete `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`) available to your service.
+Configure your Web Service in the EthioDeploy dashboard with the following exact settings:
 
-### Step 2: Create a New Web Service
-1. In your EthioDeploy dashboard, click **New Project** $\to$ **Import Git Repository**.
-2. Select your `NearByt` repository.
-3. Configure the build and start settings:
-   - **Root Directory:** Leave blank (or set to `backend` if deploying API only).
-   - **Build Command:**
-     ```bash
-     cd frontend && npm install && npm run build && cd ../backend && pip install -r requirements.txt
-     ```
-     *(If deploying the backend API only without frontend, use: `cd backend && pip install -r requirements.txt`)*
-   - **Start Command:**
-     ```bash
-     cd backend && alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers
-     ```
-     *(Or simply use the included startup script: `sh start.sh`)*
-
-### Step 3: Configure Environment Variables
-In the EthioDeploy dashboard under **Settings** $\to$ **Environment Variables**, add:
-
-| Variable | Description | Example / Required Format |
+| Setting Field | Recommended Value | Notes |
 |---|---|---|
-| `DATABASE_URL` | MySQL Connection String | Injected automatically by MySQL Addon (or construct via `DB_*`) |
-| `DB_HOST` | MySQL Host | *(Optional if `DATABASE_URL` set)* e.g. `mysql.internal` |
-| `DB_PORT` | MySQL Port | `3306` |
-| `DB_NAME` | Database Name | e.g. `nearbyt` |
-| `DB_USER` | Database User | e.g. `nearbyt` |
-| `DB_PASSWORD` | Database Password | Strong password from addon |
-| `JWT_SECRET` | Secret key for signing tokens | At least 32 random characters: `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
-| `JWT_TTL_MINUTES` | Token lifetime | `720` |
-| `LIVEKIT_URL` | LiveKit SFU WebSocket URL | `wss://<your-project>.livekit.cloud` |
-| `LIVEKIT_API_KEY` | LiveKit API Key | From LiveKit Cloud Project Settings |
-| `LIVEKIT_API_SECRET` | LiveKit API Secret | At least 32 characters from LiveKit Cloud |
-| `CORS_ORIGINS` | Allowed origins | `https://your-app.ethiodeploy.com` (or `*`) |
-| `MEETING_RETENTION_DAYS` | Days before purge | `30` |
-
-> [!NOTE]
-> Mark sensitive variables (`JWT_SECRET`, `LIVEKIT_API_SECRET`, `DB_PASSWORD`) as **Runtime Only** in the EthioDeploy environment variables settings so they are never exposed in build logs.
-
-### Step 4: Deploy & Verify
-1. Click **Deploy**.
-2. EthioDeploy will install dependencies, compile the frontend, run database migrations (`alembic upgrade head`), and boot Uvicorn.
-3. Verify application health by visiting:
-   ```
-   https://<your-app>.ethiodeploy.com/health
-   ```
-   Expected response:
-   ```json
-   {
-     "status": "ok",
-     "database": "connected"
-   }
-   ```
+| **Service Type** | `Web Service` | Persistent HTTP/WSS web service |
+| **Root Directory** | `.` | Root of the git repository |
+| **Builder** | `Dockerfile` *(or `Auto`)* | EthioDeploy detects the root `Dockerfile` |
+| **Dockerfile Path** | `Dockerfile` | Path relative to root directory |
+| **Health Check Path** | `/` *(or `/api/health`)* | Both endpoints return HTTP `200 OK` |
+| **Port** | Dynamically assigned (`$PORT`) | The container automatically binds to `0.0.0.0:$PORT` |
 
 ---
 
-## 4. Post-Deployment Verification Checklist
+## 3. Step-by-Step Deployment Walkthrough
 
-1. **Liveness Check:** `GET /api/health` returns `{"status": "ok"}` with HTTP 200.
-2. **Database Connectivity:** `GET /health` returns `{"status": "ok", "database": "connected"}`.
-3. **Frontend Rendering:** Navigating to `https://<your-app>.ethiodeploy.com/` serves the landing page.
+### Step 1: Provision the MySQL Database Addon
+1. In your EthioDeploy project dashboard, click **Addons**.
+2. Select **MySQL 8** and click **Create Addon**.
+3. Note the connection details. EthioDeploy automatically injects `DATABASE_URL` (e.g. `mysql://user:pass@host:3306/db`) into your linked web service, or provides `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, and `DB_PASSWORD`.
+
+### Step 2: Configure Environment Variables
+In your Web Service under **Settings** $\to$ **Environment Variables**, configure:
+
+| Variable | Required | Description / Example |
+|---|---|---|
+| `DATABASE_URL` | **Yes** | Injected automatically by MySQL Addon (or construct via `DB_*`) |
+| `DB_HOST` | Optional | MySQL Host (used if `DATABASE_URL` is omitted) |
+| `DB_PORT` | Optional | MySQL Port (default: `3306`) |
+| `DB_NAME` | Optional | Database Name |
+| `DB_USER` | Optional | Database User |
+| `DB_PASSWORD` | Optional | Database Password |
+| `JWT_SECRET` | **Yes** | Secret key for JWT auth (min 32 chars): `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
+| `JWT_TTL_MINUTES` | Optional | Token lifetime in minutes (default: `720` = 12 hours) |
+| `LIVEKIT_URL` | **Yes** | LiveKit SFU URL (MUST start with `wss://`, e.g. `wss://your-project.livekit.cloud`) |
+| `LIVEKIT_API_KEY` | **Yes** | API Key from LiveKit Cloud / Server |
+| `LIVEKIT_API_SECRET` | **Yes** | API Secret from LiveKit Cloud / Server (min 32 chars) |
+| `CORS_ORIGINS` | Optional | Allowed browser origins (e.g. `["https://your-app.ethiodeploy.com"]` or `*`) |
+| `MEETING_RETENTION_DAYS`| Optional | Days before ended meetings are purged (default: `30`) |
+
+> [!IMPORTANT]
+> Mark sensitive credentials (`JWT_SECRET`, `LIVEKIT_API_SECRET`, `DB_PASSWORD`) as **Runtime Only** in the EthioDeploy dashboard so they are not printed in build logs.
+
+### Step 3: Trigger Deployment
+1. Go to the **Deployments** tab and click **Deploy**.
+2. EthioDeploy will:
+   - Build the React SPA with Node 22 (`npm ci && npm run build`).
+   - Build the Python 3.12 container and install `requirements.txt`.
+   - Copy the compiled SPA to `/app/frontend/dist`.
+   - Run `entrypoint.sh`, which automatically executes `alembic upgrade head` with a connection retry loop for the MySQL addon.
+   - Start Uvicorn bound to `0.0.0.0:$PORT` with proxy headers enabled.
+
+---
+
+## 4. Verification Checklist
+
+1. **Root Page (SPA):** Visit `https://<your-app>.ethiodeploy.com/` — it should render the NearByt landing page with HTTP 200.
+2. **Liveness Probe:** `GET /api/health` returns `{"status": "ok"}` with HTTP 200.
+3. **Database Readiness Probe:** `GET /health` returns `{"status": "ok", "database": "connected"}` with HTTP 200.
 4. **Authentication:** Create an account at `/register` and sign in.
-5. **Meeting Creation:** Create a meeting on the dashboard and verify invite URL generation (`/m/<code-id>#k=<key>`).
-6. **WebRTC Media:** Join the meeting room from two browser tabs/devices to ensure LiveKit media connects securely over HTTPS/WSS.
+5. **Meeting Room & Waiting Room:**
+   - Create a meeting as host.
+   - Join as a second participant — verify the Waiting Room screen displays *"Waiting for host to admit you"*.
+   - In the host tab, verify the notification badge appears on "People" and click **Admit**.
+   - Verify the participant is admitted into the call with E2EE active.
 
 ---
 
 ## 5. Troubleshooting Common Issues
 
-| Symptom | Cause | Solution |
+| Issue / Error | Root Cause | Solution |
 |---|---|---|
-| `503 Service Unavailable` on `/health` | MySQL connection failed | Check `DATABASE_URL` or `DB_HOST`/`DB_USER`/`DB_PASSWORD` in Settings. Ensure MySQL addon is running. |
-| `Port binding failed` / Deploy timeout | Hardcoded port or `127.0.0.1` | Ensure start command uses `--host 0.0.0.0 --port $PORT`. Do not hardcode `8000`. |
-| `Value error, jwt_secret must be at least 32 characters` | `JWT_SECRET` is too short or missing | Generate a 48-char key: `python -c "import secrets; print(secrets.token_urlsafe(48))"` and set it in Environment Variables. |
-| LiveKit connection fails in meeting | Insecure protocol or bad keys | Ensure `LIVEKIT_URL` starts with `wss://` and matches your LiveKit Cloud credentials. Browsers block WebRTC and microphone permissions on insecure HTTP. |
-| `Table 'nearbyt.users' doesn't exist` | Migrations did not run | Ensure `alembic upgrade head` is included in the start command before `uvicorn`. |
+| `nixpacks build failed (exit 127)` | Using Nixpacks builder with manual compound script | Change builder to **Dockerfile** in EthioDeploy settings. |
+| `Can't connect to MySQL server` | MySQL addon still booting when web service starts | Handled automatically by the 30-second retry loop in `entrypoint.sh`. If it persists, verify `DATABASE_URL` in Settings. |
+| `Health check failed` on `/` | Health check path configuration mismatch | Both `/` and `/api/health` return HTTP 200 OK. Set Health Check Path to `/` or `/api/health`. |
+| `Value error, jwt_secret must be at least 32 characters` | `JWT_SECRET` is too short or missing | Generate a strong key: `python -c "import secrets; print(secrets.token_urlsafe(48))"` and set it in Environment Variables. |
+| `LiveKit connection failed` in meeting | Using insecure `ws://` instead of `wss://` | Browsers block camera/mic and WebSockets on insecure links. Ensure `LIVEKIT_URL` starts with `wss://`. |
+| `502 Bad Gateway` on startup | Server failed to bind to `$PORT` | The Dockerfile entrypoint binds to `0.0.0.0:$PORT` dynamically using the port injected by EthioDeploy. Do not set a hardcoded port. |

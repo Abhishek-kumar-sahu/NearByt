@@ -68,8 +68,15 @@ def api_health():
 
 
 # Serve compiled frontend SPA if frontend/dist exists (single-service deployment)
-_dist_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "frontend", "dist"))
-if os.path.isdir(_dist_dir):
+_candidate_dirs = [
+    os.environ.get("FRONTEND_DIST"),
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "frontend", "dist")),
+    "/app/frontend/dist",
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")),
+]
+_dist_dir = next((d for d in _candidate_dirs if d and os.path.isdir(d)), None)
+
+if _dist_dir:
     _assets_dir = os.path.join(_dist_dir, "assets")
     if os.path.isdir(_assets_dir):
         app.mount("/assets", StaticFiles(directory=_assets_dir), name="assets")
@@ -82,5 +89,11 @@ if os.path.isdir(_dist_dir):
         index_file = os.path.join(_dist_dir, "index.html")
         if os.path.isfile(index_file):
             return FileResponse(index_file)
+        if not full_path:
+            return JSONResponse(status_code=200, content={"status": "ok", "service": "nearbyt"})
         return JSONResponse(status_code=404, content={"detail": "Not found"})
+else:
+    @app.get("/", include_in_schema=False)
+    async def root_fallback():
+        return JSONResponse(status_code=200, content={"status": "ok", "service": "nearbyt"})
 

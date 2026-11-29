@@ -1,0 +1,47 @@
+# Version control
+.git
+.github
+.gitignore
+
+# Virtual environments and dependencies
+.venv
+venv
+ENV
+env
+node_modules
+frontend/node_modules
+tests/e2e/node_modules
+
+# Python caches and compiled files
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache
+.coverage
+htmlcov
+
+# Build artifacts
+dist
+frontend/dist
+build
+
+# Local environment secrets and databases
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite3
+backend/*.db
+
+# IDE and OS metadata
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Tests not needed in production image
+tests
+backend/tests
